@@ -5,6 +5,8 @@
 (define-constant ERR_USER_NOT_FOUND (err u103))
 (define-constant ERR_ALREADY_EXISTS (err u104))
 (define-constant ERR_INVALID_STATUS (err u105))
+(define-constant ERR_INSUFFICIENT_POINTS (err u106))
+(define-constant ERR_INVALID_TIER (err u107))
 
 (define-data-var contract-name (string-ascii 50) "CLI-Demo-Contract")
 (define-data-var total-users uint u0)
@@ -17,7 +19,9 @@
     balance: uint,
     status: (string-ascii 20),
     joined-at: uint,
-    last-activity: uint
+    last-activity: uint,
+    reward-points: uint,
+    tier: (string-ascii 10)
   }
 )
 
@@ -36,6 +40,14 @@
   { value: uint }
 )
 
+(define-map reward-tiers
+  { tier: (string-ascii 10) }
+  { 
+    min-points: uint,
+    multiplier: uint
+  }
+)
+
 (define-public (initialize-contract (name (string-ascii 50)))
   (begin
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
@@ -43,6 +55,10 @@
     (map-set contract-stats { stat-type: "total-deposits" } { value: u0 })
     (map-set contract-stats { stat-type: "total-withdrawals" } { value: u0 })
     (map-set contract-stats { stat-type: "total-transactions" } { value: u0 })
+    (map-set reward-tiers { tier: "bronze" } { min-points: u0, multiplier: u1 })
+    (map-set reward-tiers { tier: "silver" } { min-points: u100, multiplier: u2 })
+    (map-set reward-tiers { tier: "gold" } { min-points: u500, multiplier: u3 })
+    (map-set reward-tiers { tier: "platinum" } { min-points: u1000, multiplier: u5 })
     (ok true)
   )
 )
@@ -61,7 +77,9 @@
         balance: u0,
         status: "active",
         joined-at: stacks-block-height,
-        last-activity: stacks-block-height
+        last-activity: stacks-block-height,
+        reward-points: u10,
+        tier: "bronze"
       }
     )
     (var-set total-users (+ current-users u1))
@@ -84,7 +102,8 @@
       { user: user }
       (merge user-data {
         balance: (+ current-balance amount),
-        last-activity: stacks-block-height
+        last-activity: stacks-block-height,
+        reward-points: (+ (get reward-points user-data) u5)
       })
     )
     (map-set user-transactions
@@ -118,7 +137,8 @@
       { user: user }
       (merge user-data {
         balance: (- current-balance amount),
-        last-activity: stacks-block-height
+        last-activity: stacks-block-height,
+        reward-points: (+ (get reward-points user-data) u3)
       })
     )
     (map-set user-transactions
@@ -153,14 +173,16 @@
       { user: sender }
       (merge sender-data {
         balance: (- sender-balance amount),
-        last-activity: stacks-block-height
+        last-activity: stacks-block-height,
+        reward-points: (+ (get reward-points sender-data) u7)
       })
     )
     (map-set users
       { user: recipient }
       (merge recipient-data {
         balance: (+ recipient-balance amount),
-        last-activity: stacks-block-height
+        last-activity: stacks-block-height,
+        reward-points: (+ (get reward-points recipient-data) u2)
       })
     )
     (map-set user-transactions
@@ -211,6 +233,59 @@
   )
 )
 
+(define-private (calculate-tier (points uint))
+  (if (>= points u1000)
+    "platinum"
+    (if (>= points u500)
+      "gold"
+      (if (>= points u100)
+        "silver"
+        "bronze"
+      )
+    )
+  )
+)
+
+(define-public (update-user-tier (user principal))
+  (let
+    (
+      (user-data (unwrap! (map-get? users { user: user }) ERR_USER_NOT_FOUND))
+      (current-points (get reward-points user-data))
+      (new-tier (calculate-tier current-points))
+    )
+    (map-set users
+      { user: user }
+      (merge user-data { tier: new-tier })
+    )
+    (ok new-tier)
+  )
+)
+
+(define-public (redeem-rewards (points uint))
+  (let
+    (
+      (user tx-sender)
+      (user-data (unwrap! (map-get? users { user: user }) ERR_USER_NOT_FOUND))
+      (current-points (get reward-points user-data))
+      (tier-data (unwrap! (map-get? reward-tiers { tier: (get tier user-data) }) ERR_INVALID_TIER))
+      (multiplier (get multiplier tier-data))
+      (bonus-amount (* points multiplier))
+    )
+    (asserts! (var-get contract-active) ERR_INVALID_STATUS)
+    (asserts! (> points u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= current-points points) ERR_INSUFFICIENT_POINTS)
+    (map-set users
+      { user: user }
+      (merge user-data {
+        balance: (+ (get balance user-data) bonus-amount),
+        reward-points: (- current-points points),
+        last-activity: stacks-block-height
+      })
+    )
+    (ok bonus-amount)
+  )
+)
+
 (define-read-only (get-user-info (user principal))
   (map-get? users { user: user })
 )
@@ -246,4 +321,37 @@
 
 (define-read-only (is-user-registered (user principal))
   (is-some (map-get? users { user: user }))
+)
+
+(define-read-only (get-user-rewards (user principal))
+  (match (map-get? users { user: user })
+    user-data (ok {
+      points: (get reward-points user-data),
+      tier: (get tier user-data)
+    })
+    ERR_USER_NOT_FOUND
+  )
+)
+
+(define-read-only (get-tier-info (tier (string-ascii 10)))
+  (map-get? reward-tiers { tier: tier })
+)
+
+(define-read-only (get-all-tiers)
+  {
+    bronze: (unwrap-panic (map-get? reward-tiers { tier: "bronze" })),
+    silver: (unwrap-panic (map-get? reward-tiers { tier: "silver" })),
+    gold: (unwrap-panic (map-get? reward-tiers { tier: "gold" })),
+    platinum: (unwrap-panic (map-get? reward-tiers { tier: "platinum" }))
+  }
+)
+
+(define-read-only (calculate-redemption-value (user principal) (points uint))
+  (match (map-get? users { user: user })
+    user-data (match (map-get? reward-tiers { tier: (get tier user-data) })
+      tier-data (ok (* points (get multiplier tier-data)))
+      ERR_INVALID_TIER
+    )
+    ERR_USER_NOT_FOUND
+  )
 )
