@@ -7,6 +7,8 @@
 (define-constant ERR_INVALID_STATUS (err u105))
 (define-constant ERR_INSUFFICIENT_POINTS (err u106))
 (define-constant ERR_INVALID_TIER (err u107))
+(define-constant ERR_INVALID_RANGE (err u108))
+(define-constant ERR_NO_TRANSACTIONS (err u109))
 
 (define-data-var contract-name (string-ascii 50) "CLI-Demo-Contract")
 (define-data-var total-users uint u0)
@@ -48,6 +50,28 @@
   }
 )
 
+(define-map user-analytics
+  { user: principal }
+  {
+    total-deposits: uint,
+    total-withdrawals: uint,
+    total-transfers-sent: uint,
+    total-transfers-received: uint,
+    transaction-count: uint,
+    first-transaction: uint,
+    last-transaction: uint
+  }
+)
+
+(define-map daily-activity
+  { date: uint }
+  {
+    unique-users: uint,
+    total-transactions: uint,
+    total-volume: uint
+  }
+)
+
 (define-public (initialize-contract (name (string-ascii 50)))
   (begin
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
@@ -80,6 +104,18 @@
         last-activity: stacks-block-height,
         reward-points: u10,
         tier: "bronze"
+      }
+    )
+    (map-set user-analytics
+      { user: user }
+      {
+        total-deposits: u0,
+        total-withdrawals: u0,
+        total-transfers-sent: u0,
+        total-transfers-received: u0,
+        transaction-count: u0,
+        first-transaction: stacks-block-height,
+        last-transaction: stacks-block-height
       }
     )
     (var-set total-users (+ current-users u1))
@@ -115,6 +151,30 @@
         success: true
       }
     )
+    (let
+      (
+        (analytics-data (default-to 
+          { 
+            total-deposits: u0, 
+            total-withdrawals: u0, 
+            total-transfers-sent: u0, 
+            total-transfers-received: u0, 
+            transaction-count: u0, 
+            first-transaction: stacks-block-height, 
+            last-transaction: stacks-block-height 
+          } 
+          (map-get? user-analytics { user: user })
+        ))
+      )
+      (map-set user-analytics
+        { user: user }
+        (merge analytics-data {
+          total-deposits: (+ (get total-deposits analytics-data) amount),
+          transaction-count: (+ (get transaction-count analytics-data) u1),
+          last-transaction: stacks-block-height
+        })
+      )
+    )
     (map-set contract-stats { stat-type: "total-deposits" } { value: (+ total-deps amount) })
     (map-set contract-stats { stat-type: "total-transactions" } { value: (+ tx-count u1) })
     (ok amount)
@@ -149,6 +209,19 @@
         timestamp: stacks-block-height,
         success: true
       }
+    )
+    (let
+      (
+        (analytics-data (unwrap-panic (map-get? user-analytics { user: user })))
+      )
+      (map-set user-analytics
+        { user: user }
+        (merge analytics-data {
+          total-withdrawals: (+ (get total-withdrawals analytics-data) amount),
+          transaction-count: (+ (get transaction-count analytics-data) u1),
+          last-transaction: stacks-block-height
+        })
+      )
     )
     (map-set contract-stats { stat-type: "total-withdrawals" } { value: (+ total-withdrawals amount) })
     (map-set contract-stats { stat-type: "total-transactions" } { value: (+ tx-count u1) })
@@ -202,6 +275,28 @@
         timestamp: stacks-block-height,
         success: true
       }
+    )
+    (let
+      (
+        (sender-analytics (unwrap-panic (map-get? user-analytics { user: sender })))
+        (recipient-analytics (unwrap-panic (map-get? user-analytics { user: recipient })))
+      )
+      (map-set user-analytics
+        { user: sender }
+        (merge sender-analytics {
+          total-transfers-sent: (+ (get total-transfers-sent sender-analytics) amount),
+          transaction-count: (+ (get transaction-count sender-analytics) u1),
+          last-transaction: stacks-block-height
+        })
+      )
+      (map-set user-analytics
+        { user: recipient }
+        (merge recipient-analytics {
+          total-transfers-received: (+ (get total-transfers-received recipient-analytics) amount),
+          transaction-count: (+ (get transaction-count recipient-analytics) u1),
+          last-transaction: stacks-block-height
+        })
+      )
     )
     (map-set contract-stats { stat-type: "total-transactions" } { value: (+ tx-count u2) })
     (ok amount)
@@ -352,6 +447,89 @@
       tier-data (ok (* points (get multiplier tier-data)))
       ERR_INVALID_TIER
     )
+    ERR_USER_NOT_FOUND
+  )
+)
+
+(define-read-only (get-user-analytics (user principal))
+  (map-get? user-analytics { user: user })
+)
+
+(define-read-only (get-user-transaction-history (user principal) (start uint) (limit uint))
+  (let
+    (
+      (analytics-data (map-get? user-analytics { user: user }))
+    )
+    (asserts! (is-some analytics-data) ERR_USER_NOT_FOUND)
+    (asserts! (and (> limit u0) (<= limit u50)) ERR_INVALID_RANGE)
+    (ok {
+      analytics: (unwrap-panic analytics-data),
+      start: start,
+      limit: limit
+    })
+  )
+)
+
+(define-read-only (get-user-activity-summary (user principal))
+  (match (map-get? user-analytics { user: user })
+    analytics-data (ok {
+      total-activity: (+ 
+        (+ (get total-deposits analytics-data) (get total-withdrawals analytics-data))
+        (+ (get total-transfers-sent analytics-data) (get total-transfers-received analytics-data))
+      ),
+      transaction-count: (get transaction-count analytics-data),
+      days-active: (if (> (get last-transaction analytics-data) (get first-transaction analytics-data))
+        (- (get last-transaction analytics-data) (get first-transaction analytics-data))
+        u1
+      ),
+      avg-activity-per-day: (if (> (get transaction-count analytics-data) u0)
+        (/ (get transaction-count analytics-data) 
+           (if (> (get last-transaction analytics-data) (get first-transaction analytics-data))
+             (- (get last-transaction analytics-data) (get first-transaction analytics-data))
+             u1
+           )
+        )
+        u0
+      )
+    })
+    ERR_USER_NOT_FOUND
+  )
+)
+
+(define-read-only (get-contract-activity-stats)
+  {
+    total-registered-users: (var-get total-users),
+    total-deposits: (default-to u0 (get value (map-get? contract-stats { stat-type: "total-deposits" }))),
+    total-withdrawals: (default-to u0 (get value (map-get? contract-stats { stat-type: "total-withdrawals" }))),
+    total-transactions: (default-to u0 (get value (map-get? contract-stats { stat-type: "total-transactions" }))),
+    contract-age: (- stacks-block-height (var-get deployment-block))
+  }
+)
+
+(define-read-only (get-user-transaction-patterns (user principal))
+  (match (map-get? user-analytics { user: user })
+    analytics-data (ok {
+      deposit-percentage: (if (> (get transaction-count analytics-data) u0)
+        (/ (* (get total-deposits analytics-data) u100) 
+           (+ (+ (get total-deposits analytics-data) (get total-withdrawals analytics-data))
+              (+ (get total-transfers-sent analytics-data) (get total-transfers-received analytics-data))
+           )
+        )
+        u0
+      ),
+      withdrawal-percentage: (if (> (get transaction-count analytics-data) u0)
+        (/ (* (get total-withdrawals analytics-data) u100)
+           (+ (+ (get total-deposits analytics-data) (get total-withdrawals analytics-data))
+              (+ (get total-transfers-sent analytics-data) (get total-transfers-received analytics-data))
+           )
+        )
+        u0
+      ),
+      transfer-ratio: (if (> (get total-transfers-received analytics-data) u0)
+        (/ (get total-transfers-sent analytics-data) (get total-transfers-received analytics-data))
+        (get total-transfers-sent analytics-data)
+      )
+    })
     ERR_USER_NOT_FOUND
   )
 )
