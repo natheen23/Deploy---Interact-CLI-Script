@@ -9,11 +9,16 @@
 (define-constant ERR_INVALID_TIER (err u107))
 (define-constant ERR_INVALID_RANGE (err u108))
 (define-constant ERR_NO_TRANSACTIONS (err u109))
+(define-constant ERR_TIMELOCK_NOT_READY (err u110))
+(define-constant ERR_TIMELOCK_NOT_FOUND (err u111))
+(define-constant ERR_TIMELOCK_ALREADY_EXECUTED (err u112))
+(define-constant ERR_TIMELOCK_ALREADY_CANCELLED (err u113))
 
 (define-data-var contract-name (string-ascii 50) "CLI-Demo-Contract")
 (define-data-var total-users uint u0)
 (define-data-var contract-active bool true)
 (define-data-var deployment-block uint stacks-block-height)
+(define-data-var next-timelock-id uint u1)
 
 (define-map users 
   { user: principal }
@@ -69,6 +74,19 @@
     unique-users: uint,
     total-transactions: uint,
     total-volume: uint
+  }
+)
+
+(define-map timelocks
+  { timelock-id: uint }
+  {
+    sender: principal,
+    recipient: principal,
+    amount: uint,
+    unlock-block: uint,
+    tx-type: (string-ascii 20),
+    status: (string-ascii 20),
+    created-at: uint
   }
 )
 
@@ -381,6 +399,106 @@
   )
 )
 
+(define-public (create-timelock (recipient principal) (amount uint) (unlock-blocks uint) (tx-type (string-ascii 20)))
+  (let
+    (
+      (sender tx-sender)
+      (sender-data (unwrap! (map-get? users { user: sender }) ERR_USER_NOT_FOUND))
+      (sender-balance (get balance sender-data))
+      (timelock-id (var-get next-timelock-id))
+      (unlock-block (+ stacks-block-height unlock-blocks))
+    )
+    (asserts! (var-get contract-active) ERR_INVALID_STATUS)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= sender-balance amount) ERR_INSUFFICIENT_BALANCE)
+    (asserts! (> unlock-blocks u0) ERR_INVALID_RANGE)
+    (asserts! (is-some (map-get? users { user: recipient })) ERR_USER_NOT_FOUND)
+    (map-set users
+      { user: sender }
+      (merge sender-data {
+        balance: (- sender-balance amount),
+        last-activity: stacks-block-height
+      })
+    )
+    (map-set timelocks
+      { timelock-id: timelock-id }
+      {
+        sender: sender,
+        recipient: recipient,
+        amount: amount,
+        unlock-block: unlock-block,
+        tx-type: tx-type,
+        status: "pending",
+        created-at: stacks-block-height
+      }
+    )
+    (var-set next-timelock-id (+ timelock-id u1))
+    (ok timelock-id)
+  )
+)
+
+(define-public (execute-timelock (timelock-id uint))
+  (let
+    (
+      (timelock-data (unwrap! (map-get? timelocks { timelock-id: timelock-id }) ERR_TIMELOCK_NOT_FOUND))
+      (sender (get sender timelock-data))
+      (recipient (get recipient timelock-data))
+      (amount (get amount timelock-data))
+      (unlock-block (get unlock-block timelock-data))
+      (status (get status timelock-data))
+      (recipient-data (unwrap! (map-get? users { user: recipient }) ERR_USER_NOT_FOUND))
+      (recipient-balance (get balance recipient-data))
+    )
+    (asserts! (var-get contract-active) ERR_INVALID_STATUS)
+    (asserts! (>= stacks-block-height unlock-block) ERR_TIMELOCK_NOT_READY)
+    (asserts! (is-eq status "pending") ERR_TIMELOCK_ALREADY_EXECUTED)
+    (map-set users
+      { user: recipient }
+      (merge recipient-data {
+        balance: (+ recipient-balance amount),
+        last-activity: stacks-block-height
+      })
+    )
+    (map-set timelocks
+      { timelock-id: timelock-id }
+      (merge timelock-data {
+        status: "executed"
+      })
+    )
+    (ok amount)
+  )
+)
+
+(define-public (cancel-timelock (timelock-id uint))
+  (let
+    (
+      (timelock-data (unwrap! (map-get? timelocks { timelock-id: timelock-id }) ERR_TIMELOCK_NOT_FOUND))
+      (sender (get sender timelock-data))
+      (amount (get amount timelock-data))
+      (status (get status timelock-data))
+      (sender-data (unwrap! (map-get? users { user: sender }) ERR_USER_NOT_FOUND))
+      (sender-balance (get balance sender-data))
+    )
+    (asserts! (var-get contract-active) ERR_INVALID_STATUS)
+    (asserts! (is-eq tx-sender sender) ERR_UNAUTHORIZED)
+    (asserts! (is-eq status "pending") ERR_TIMELOCK_ALREADY_CANCELLED)
+    (map-set users
+      { user: sender }
+      (merge sender-data {
+        balance: (+ sender-balance amount),
+        last-activity: stacks-block-height
+      })
+    )
+    (map-set timelocks
+      { timelock-id: timelock-id }
+      (merge timelock-data {
+        status: "cancelled"
+      })
+    )
+    (ok amount)
+  )
+)
+
 (define-read-only (get-user-info (user principal))
   (map-get? users { user: user })
 )
@@ -532,4 +650,53 @@
     })
     ERR_USER_NOT_FOUND
   )
+)
+
+(define-read-only (get-timelock (timelock-id uint))
+  (map-get? timelocks { timelock-id: timelock-id })
+)
+
+(define-read-only (get-timelock-status (timelock-id uint))
+  (match (map-get? timelocks { timelock-id: timelock-id })
+    timelock-data (ok {
+      status: (get status timelock-data),
+      blocks-remaining: (if (> (get unlock-block timelock-data) stacks-block-height)
+        (- (get unlock-block timelock-data) stacks-block-height)
+        u0
+      ),
+      is-ready: (>= stacks-block-height (get unlock-block timelock-data))
+    })
+    ERR_TIMELOCK_NOT_FOUND
+  )
+)
+
+(define-read-only (get-user-timelocks-sent (user principal))
+  (ok "Query individual timelock IDs for detailed information")
+)
+
+(define-read-only (get-user-timelocks-received (user principal))
+  (ok "Query individual timelock IDs for detailed information")
+)
+
+(define-read-only (get-timelock-summary (timelock-id uint))
+  (match (map-get? timelocks { timelock-id: timelock-id })
+    timelock-data (ok {
+      sender: (get sender timelock-data),
+      recipient: (get recipient timelock-data),
+      amount: (get amount timelock-data),
+      unlock-block: (get unlock-block timelock-data),
+      tx-type: (get tx-type timelock-data),
+      status: (get status timelock-data),
+      created-at: (get created-at timelock-data),
+      blocks-until-unlock: (if (> (get unlock-block timelock-data) stacks-block-height)
+        (- (get unlock-block timelock-data) stacks-block-height)
+        u0
+      )
+    })
+    ERR_TIMELOCK_NOT_FOUND
+  )
+)
+
+(define-read-only (calculate-timelock-fee (amount uint))
+  (ok u0)
 )
