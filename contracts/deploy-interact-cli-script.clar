@@ -13,6 +13,9 @@
 (define-constant ERR_TIMELOCK_NOT_FOUND (err u111))
 (define-constant ERR_TIMELOCK_ALREADY_EXECUTED (err u112))
 (define-constant ERR_TIMELOCK_ALREADY_CANCELLED (err u113))
+(define-constant ERR_INSUFFICIENT_ALLOWANCE (err u114))
+(define-constant ERR_ALLOWANCE_NOT_FOUND (err u115))
+(define-constant ERR_CANNOT_DELEGATE_TO_SELF (err u116))
 
 (define-data-var contract-name (string-ascii 50) "CLI-Demo-Contract")
 (define-data-var total-users uint u0)
@@ -87,6 +90,15 @@
     tx-type: (string-ascii 20),
     status: (string-ascii 20),
     created-at: uint
+  }
+)
+
+(define-map allowances
+  { owner: principal, spender: principal }
+  {
+    amount: uint,
+    created-at: uint,
+    last-updated: uint
   }
 )
 
@@ -499,6 +511,123 @@
   )
 )
 
+(define-public (approve (spender principal) (amount uint))
+  (let
+    (
+      (owner tx-sender)
+    )
+    (asserts! (var-get contract-active) ERR_INVALID_STATUS)
+    (asserts! (not (is-eq owner spender)) ERR_CANNOT_DELEGATE_TO_SELF)
+    (asserts! (is-some (map-get? users { user: owner })) ERR_USER_NOT_FOUND)
+    (asserts! (is-some (map-get? users { user: spender })) ERR_USER_NOT_FOUND)
+    (map-set allowances
+      { owner: owner, spender: spender }
+      {
+        amount: amount,
+        created-at: stacks-block-height,
+        last-updated: stacks-block-height
+      }
+    )
+    (ok amount)
+  )
+)
+
+(define-public (increase-allowance (spender principal) (add-amount uint))
+  (let
+    (
+      (owner tx-sender)
+      (current-allowance (default-to 
+        { amount: u0, created-at: stacks-block-height, last-updated: stacks-block-height }
+        (map-get? allowances { owner: owner, spender: spender })
+      ))
+      (new-amount (+ (get amount current-allowance) add-amount))
+    )
+    (asserts! (var-get contract-active) ERR_INVALID_STATUS)
+    (asserts! (not (is-eq owner spender)) ERR_CANNOT_DELEGATE_TO_SELF)
+    (asserts! (> add-amount u0) ERR_INVALID_AMOUNT)
+    (map-set allowances
+      { owner: owner, spender: spender }
+      (merge current-allowance {
+        amount: new-amount,
+        last-updated: stacks-block-height
+      })
+    )
+    (ok new-amount)
+  )
+)
+
+(define-public (decrease-allowance (spender principal) (sub-amount uint))
+  (let
+    (
+      (owner tx-sender)
+      (current-allowance (unwrap! (map-get? allowances { owner: owner, spender: spender }) ERR_ALLOWANCE_NOT_FOUND))
+      (current-amount (get amount current-allowance))
+      (new-amount (if (>= current-amount sub-amount) (- current-amount sub-amount) u0))
+    )
+    (asserts! (var-get contract-active) ERR_INVALID_STATUS)
+    (asserts! (> sub-amount u0) ERR_INVALID_AMOUNT)
+    (map-set allowances
+      { owner: owner, spender: spender }
+      (merge current-allowance {
+        amount: new-amount,
+        last-updated: stacks-block-height
+      })
+    )
+    (ok new-amount)
+  )
+)
+
+(define-public (transfer-from (owner principal) (recipient principal) (amount uint))
+  (let
+    (
+      (spender tx-sender)
+      (allowance-data (unwrap! (map-get? allowances { owner: owner, spender: spender }) ERR_ALLOWANCE_NOT_FOUND))
+      (current-allowance (get amount allowance-data))
+      (owner-data (unwrap! (map-get? users { user: owner }) ERR_USER_NOT_FOUND))
+      (recipient-data (unwrap! (map-get? users { user: recipient }) ERR_USER_NOT_FOUND))
+      (owner-balance (get balance owner-data))
+      (recipient-balance (get balance recipient-data))
+    )
+    (asserts! (var-get contract-active) ERR_INVALID_STATUS)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= current-allowance amount) ERR_INSUFFICIENT_ALLOWANCE)
+    (asserts! (>= owner-balance amount) ERR_INSUFFICIENT_BALANCE)
+    (map-set users
+      { user: owner }
+      (merge owner-data {
+        balance: (- owner-balance amount),
+        last-activity: stacks-block-height
+      })
+    )
+    (map-set users
+      { user: recipient }
+      (merge recipient-data {
+        balance: (+ recipient-balance amount),
+        last-activity: stacks-block-height
+      })
+    )
+    (map-set allowances
+      { owner: owner, spender: spender }
+      (merge allowance-data {
+        amount: (- current-allowance amount),
+        last-updated: stacks-block-height
+      })
+    )
+    (ok amount)
+  )
+)
+
+(define-public (revoke-allowance (spender principal))
+  (let
+    (
+      (owner tx-sender)
+    )
+    (asserts! (var-get contract-active) ERR_INVALID_STATUS)
+    (map-delete allowances { owner: owner, spender: spender })
+    (ok true)
+  )
+)
+
 (define-read-only (get-user-info (user principal))
   (map-get? users { user: user })
 )
@@ -699,4 +828,39 @@
 
 (define-read-only (calculate-timelock-fee (amount uint))
   (ok u0)
+)
+
+(define-read-only (get-allowance (owner principal) (spender principal))
+  (map-get? allowances { owner: owner, spender: spender })
+)
+
+(define-read-only (get-allowance-amount (owner principal) (spender principal))
+  (match (map-get? allowances { owner: owner, spender: spender })
+    allowance-data (ok (get amount allowance-data))
+    (ok u0)
+  )
+)
+
+(define-read-only (check-allowance (owner principal) (spender principal) (amount uint))
+  (match (map-get? allowances { owner: owner, spender: spender })
+    allowance-data (ok {
+      has-allowance: (>= (get amount allowance-data) amount),
+      current-allowance: (get amount allowance-data),
+      required-amount: amount,
+      shortfall: (if (>= (get amount allowance-data) amount)
+        u0
+        (- amount (get amount allowance-data))
+      )
+    })
+    (ok {
+      has-allowance: false,
+      current-allowance: u0,
+      required-amount: amount,
+      shortfall: amount
+    })
+  )
+)
+
+(define-read-only (get-all-user-allowances-summary (user principal))
+  (ok "Query specific owner-spender pairs for detailed allowance information")
 )
