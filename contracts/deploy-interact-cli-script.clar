@@ -864,3 +864,73 @@
 (define-read-only (get-all-user-allowances-summary (user principal))
   (ok "Query specific owner-spender pairs for detailed allowance information")
 )
+
+(define-read-only (simulate-transaction (kind (string-ascii 20)) (sender principal) (recipient principal) (amount uint))
+  (let
+    (
+      (active (var-get contract-active))
+      (sender-data (map-get? users { user: sender }))
+      (recipient-data (map-get? users { user: recipient }))
+      (sender-exists (is-some sender-data))
+      (recipient-exists (is-some recipient-data))
+      (sender-balance (if sender-exists (get balance (unwrap-panic sender-data)) u0))
+      (recipient-balance (if recipient-exists (get balance (unwrap-panic recipient-data)) u0))
+      (valid-amount (> amount u0))
+      (can-withdraw (and sender-exists (>= sender-balance amount)))
+      (can-transfer (and sender-exists recipient-exists (>= sender-balance amount)))
+      (ok-deposit (and active sender-exists valid-amount))
+      (ok-withdraw (and active valid-amount can-withdraw))
+      (ok-transfer (and active valid-amount can-transfer))
+    )
+    (if (is-eq kind "deposit")
+      (ok {
+        action: kind,
+        ok: ok-deposit,
+        sender: sender,
+        recipient: recipient,
+        sender-current: sender-balance,
+        recipient-current: recipient-balance,
+        sender-after: (+ sender-balance amount),
+        recipient-after: recipient-balance,
+        reason: (if ok-deposit "none" "failed")
+      })
+      (if (is-eq kind "withdraw")
+        (ok {
+          action: kind,
+          ok: ok-withdraw,
+          sender: sender,
+          recipient: recipient,
+          sender-current: sender-balance,
+          recipient-current: recipient-balance,
+          sender-after: (if ok-withdraw (- sender-balance amount) sender-balance),
+          recipient-after: recipient-balance,
+          reason: (if ok-withdraw "none" "failed")
+        })
+        (if (is-eq kind "transfer")
+          (ok {
+            action: kind,
+            ok: ok-transfer,
+            sender: sender,
+            recipient: recipient,
+            sender-current: sender-balance,
+            recipient-current: recipient-balance,
+            sender-after: (if ok-transfer (- sender-balance amount) sender-balance),
+            recipient-after: (if ok-transfer (+ recipient-balance amount) recipient-balance),
+            reason: (if ok-transfer "none" "failed")
+          })
+          (ok {
+            action: kind,
+            ok: false,
+            sender: sender,
+            recipient: recipient,
+            sender-current: sender-balance,
+            recipient-current: recipient-balance,
+            sender-after: sender-balance,
+            recipient-after: recipient-balance,
+            reason: "invalid-kind"
+          })
+        )
+      )
+    )
+  )
+)
